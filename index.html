@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>Nachtragsmanager</title>
+<title>LC Tool</title>
 <!-- Damit Browser und Handy die Seite als App mit eigenem Symbol installieren koennen -->
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="symbol-192.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="theme-color" content="#14304D">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Nachträge">
+<meta name="apple-mobile-web-app-title" content="LC Tool">
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
@@ -49,6 +49,110 @@
   </form>
 </div>
 <script>
+// ---- Zweiter Schritt der Anmeldung (Code aus einer Authenticator App) --------------------------
+// Dieser Block steht wortgleich in der Startseite (datenbank/start/index.html) und im Programm, der Test vergleicht beide.
+// Ob ein Code noetig ist, entscheidet die Datenbank (nm_zweiter_schritt). Ohne Code gibt sie keine Daten heraus,
+// dieser Block ist nur die Oberflaeche dazu. Ergebnis: null (nichts noetig) oder die neue, bestaetigte Sitzung.
+async function zweiterSchritt(ziel, sitzung, verlangt) {
+  const MERKER = "nachtragsmanager_geraet"; // je Konto ein Geraeteschluessel, 30 Tage gueltig
+  const geraete = () => { try { return JSON.parse(localStorage.getItem(MERKER) || "{}") || {}; } catch (e) { return {}; } };
+  const geraetSetzen = wert => { const g = geraete(); if (wert) g[sitzung.konto] = wert; else delete g[sitzung.konto]; try { localStorage.setItem(MERKER, JSON.stringify(g)); } catch (e) {} };
+  const ruf = async (pfad, methode, daten, token) => {
+    const r = await fetch(ziel.url + pfad, {
+      method: methode, body: daten === undefined ? undefined : JSON.stringify(daten),
+      headers: { apikey: ziel.schluessel, Authorization: "Bearer " + (token || sitzung.token), "Content-Type": "application/json" }
+    });
+    const d = await r.json().catch(() => null);
+    if (r.ok) return d;
+    const f = new Error(r.status === 429 ? "Zu viele Versuche. Bitte ein paar Minuten warten."
+      : d && d.error_code === "mfa_verification_failed" ? "Der Code stimmt nicht oder ist schon abgelaufen. Bitte den nächsten Code nehmen."
+      : "Das hat nicht geklappt (Fehler " + r.status + "). Bitte noch einmal versuchen.");
+    f.status = r.status;
+    throw f;
+  };
+
+  let schritt = verlangt;
+  if (!schritt) {
+    try { schritt = await ruf("/rest/v1/rpc/nm_zweiter_schritt", "POST", {}); }
+    catch (e) { if (e.status !== 404) throw e; schritt = "ok"; } // Datenbank kennt den zweiten Schritt noch nicht
+    if (schritt === "code" && geraete()[sitzung.konto]) {
+      if (await ruf("/rest/v1/rpc/nm_geraet_vorzeigen", "POST", { p_schluessel: geraete()[sitzung.konto] }) === true) return null;
+      geraetSetzen(null);
+    }
+  }
+  if (schritt !== "code" && schritt !== "einrichten") return null;
+
+  let faktor, neu = null;
+  const faktoren = ((await ruf("/auth/v1/user", "GET")) || {}).factors || [];
+  if (schritt === "code") {
+    faktor = (faktoren.find(f => f.factor_type === "totp" && f.status === "verified") || {}).id;
+    if (!faktor) throw new Error("Für dieses Konto ist keine App eingerichtet. Bitte im Büro Bescheid geben.");
+  } else {
+    for (const f of faktoren) if (f.status !== "verified") await ruf("/auth/v1/factors/" + f.id, "DELETE"); // angefangene Versuche wegräumen
+    neu = await ruf("/auth/v1/factors", "POST", { factor_type: "totp", friendly_name: "App " + new Date().toISOString(), issuer: "LC Tool" });
+    faktor = neu.id;
+  }
+
+  return new Promise((fertig, abbruch) => {
+    const decke = document.createElement("div");
+    decke.id = "zweiterSchritt";
+    decke.style.cssText = "position:fixed;inset:0;z-index:100001;overflow:auto;padding:20px;display:flex;background:radial-gradient(120% 100% at 15% 0%,#1F4C73 0%,#14304D 38%,#0B1E30 72%,#050D16 100%);font:15px/1.5 system-ui,'Segoe UI',sans-serif;color:#1d2430";
+    decke.innerHTML = `<form style="margin:auto;background:#fff;border-radius:18px;padding:28px 30px;width:100%;max-width:420px;box-shadow:0 24px 60px rgba(0,0,0,.4);display:block" autocomplete="off">
+      <h1 style="font-size:21px;margin:0 0 8px;text-align:center;color:#1d2430">${neu ? "App einrichten" : "Code eingeben"}</h1>
+      ${neu ? `<p style="margin:0 0 10px">Zur Sicherheit braucht dein Konto zusätzlich einen Code vom Handy. Das richtest du nur einmal ein.</p>
+      <ol style="margin:0 0 10px;padding-left:20px"><li>Auf dem Handy <b>Microsoft Authenticator</b> oder <b>Google Authenticator</b> öffnen.</li><li>Dort ein neues Konto hinzufügen und dieses Bild scannen.</li><li>Den Code aus der App unten eintippen.</li></ol>
+      <img id="zsBild" alt="QR Code zum Scannen" style="display:block;width:190px;height:190px;margin:0 auto 8px;background:#fff">
+      <details style="margin:0 0 12px;font-size:13px;color:#5b6576"><summary style="cursor:pointer">Scannen geht nicht?</summary>
+        <p style="margin:6px 0">Ist die App auf diesem Gerät: <a id="zsLink" style="color:#14304D;font-weight:600">hier öffnen</a>. Sonst diesen Schlüssel in der App von Hand eingeben:</p>
+        <code id="zsSchluessel" style="word-break:break-all;user-select:all;font-size:14px;color:#1d2430"></code></details>`
+      : `<p style="margin:0 0 12px;text-align:center">Öffne die Authenticator App auf deinem Handy und tippe den Code für <b>LC Tool</b> ein.</p>`}
+      <input id="zsCode" inputmode="numeric" autocomplete="one-time-code" maxlength="7" aria-label="Code aus der App" placeholder="000000" style="display:block;width:100%;box-sizing:border-box;font:600 26px/1.3 ui-monospace,Consolas,monospace;letter-spacing:8px;text-align:center;padding:10px;border:1px solid #b9c2cf;border-radius:10px;background:#fff;color:#1d2430">
+      <label style="display:flex;gap:9px;align-items:flex-start;margin:12px 0 0;font-size:14px;color:#1d2430;cursor:pointer"><input type="checkbox" id="zsMerken" checked style="width:18px;height:18px;flex:none;margin:2px 0 0"><span>Dieses Gerät 30 Tage merken<br><span style="font-size:12.5px;color:#5b6576">Auf fremden Geräten den Haken bitte wegnehmen.</span></span></label>
+      <p id="zsFehler" role="alert" style="color:#b3261e;font-weight:600;font-size:13.5px;min-height:20px;margin:8px 0 4px"></p>
+      <button type="submit" id="zsLos" style="display:block;width:100%;font:600 16px system-ui,sans-serif;padding:12px;border:0;border-radius:9px;background:#14304D;color:#fff;cursor:pointer">Bestätigen</button>
+      <button type="button" id="zsAbbrechen" style="display:block;width:100%;font:14px system-ui,sans-serif;padding:10px;margin-top:4px;border:0;background:none;color:#5b6576;cursor:pointer">Abbrechen</button>
+      <p style="margin:6px 0 0;font-size:12.5px;color:#5b6576;text-align:center">Handy verloren oder neu? Bitte beim Admin melden.</p>
+    </form>`;
+    document.body.appendChild(decke);
+    const el = id => decke.querySelector("#" + id);
+    if (neu) {
+      const bild = String(neu.totp.qr_code || "");
+      el("zsBild").src = bild.startsWith("data:") ? bild : "data:image/svg+xml;utf8," + encodeURIComponent(bild);
+      el("zsSchluessel").textContent = neu.totp.secret;
+      if (/^otpauth:/.test(neu.totp.uri || "")) el("zsLink").href = neu.totp.uri;
+    }
+    let laeuft = false;
+    const los = async () => {
+      const code = el("zsCode").value.replace(/\D/g, "");
+      if (laeuft) return;
+      if (code.length !== 6) { el("zsFehler").textContent = "Der Code hat 6 Ziffern."; return; }
+      laeuft = true;
+      el("zsFehler").textContent = "";
+      el("zsLos").disabled = true;
+      el("zsLos").textContent = "Prüfe ...";
+      try {
+        const frage = await ruf("/auth/v1/factors/" + faktor + "/challenge", "POST", {});
+        const d = await ruf("/auth/v1/factors/" + faktor + "/verify", "POST", { challenge_id: frage.id, code });
+        if (el("zsMerken").checked) { try { geraetSetzen(await ruf("/rest/v1/rpc/nm_geraet_merken", "POST", {}, d.access_token)); } catch (e) {} } // klappt das nicht, wird eben wieder gefragt
+        decke.remove();
+        fertig(d);
+      } catch (e) {
+        laeuft = false;
+        el("zsFehler").textContent = e instanceof TypeError ? "Keine Verbindung. Bitte Internet prüfen." : e.message;
+        el("zsLos").disabled = false;
+        el("zsLos").textContent = "Bestätigen";
+        el("zsCode").value = "";
+        el("zsCode").focus();
+      }
+    };
+    decke.querySelector("form").addEventListener("submit", ev => { ev.preventDefault(); los(); });
+    el("zsCode").addEventListener("input", () => { if (el("zsCode").value.replace(/\D/g, "").length === 6) los(); });
+    el("zsAbbrechen").addEventListener("click", () => { if (laeuft) return; decke.remove(); const f = new Error("Ohne den Code geht es nicht weiter. Bitte noch einmal anmelden."); f.abgebrochen = true; abbruch(f); });
+    setTimeout(() => el("zsCode") && el("zsCode").focus(), 50);
+  });
+}
+// ---- Ende zweiter Schritt ---------------------------------------------------------------------
+
 (function () {
   "use strict";
   // Alles in dieser Funktion, damit nach dem Start des Programms keine Namen im Weg sind.
@@ -66,6 +170,19 @@
     navigator.serviceWorker.register("sw.js").catch(function () {});
   }
 
+  function merken(d, email) {
+    try { sessionStorage.setItem(MERKER, JSON.stringify({ erneuern: d.refresh_token, email: (d.user || {}).email || email || "" })); } catch (e) {}
+    return d;
+  }
+
+  // Passwort stimmt: falls noetig noch den Code aus der App abfragen. Ergebnis ist das Token zum Laden.
+  function pruefen(d) {
+    var email = (d.user || {}).email || "";
+    return zweiterSchritt(ZIEL, { token: d.access_token, konto: (d.user || {}).id || email }).then(function (neu) {
+      return neu ? merken(neu, email).access_token : d.access_token;
+    });
+  }
+
   function anmeldung(art, body) {
     return fetch(ZIEL.url + "/auth/v1/token?grant_type=" + art, {
       method: "POST",
@@ -77,8 +194,7 @@
           var text = d.error_description || d.msg || d.message || ("Fehler " + r.status);
           throw new Error(/invalid login/i.test(text) ? "E-Mail oder Passwort stimmt nicht." : text);
         }
-        try { sessionStorage.setItem(MERKER, JSON.stringify({ erneuern: d.refresh_token, email: (d.user || {}).email || body.email || "" })); } catch (e) {}
-        return d.access_token;
+        return merken(d, body.email);
       });
     });
   }
@@ -88,7 +204,7 @@
       headers: { apikey: ZIEL.schluessel, Authorization: "Bearer " + token }
     }).then(function (r) {
       if (!r.ok) throw new Error(r.status === 400 || r.status === 403 || r.status === 404
-        ? "Dieses Konto hat keinen Zugang zum Nachtragsmanager. Bitte im Büro Bescheid geben."
+        ? "Dieses Konto hat keinen Zugang zum LC Tool. Bitte im Büro Bescheid geben."
         : "Das Programm konnte nicht geladen werden (Fehler " + r.status + ").");
       return r.text();
     });
@@ -114,8 +230,9 @@
     $("knopf").textContent = "Melde an ...";
     var formular = this;
     anmeldung("password", { email: $("email").value.trim(), password: $("passwort").value })
+      .then(pruefen)
       .then(function (token) {
-        $("knopf").textContent = "Lade den Nachtragsmanager ...";
+        $("knopf").textContent = "Lade das LC Tool ...";
         // Browser bitten, die Zugangsdaten im eigenen Passwortspeicher anzubieten
         var speichern = window.PasswordCredential ? navigator.credentials.store(new PasswordCredential(formular)).catch(function () {}) : Promise.resolve();
         return Promise.all([ programmLaden(token), speichern ]);
@@ -130,11 +247,12 @@
   if (gemerkt && gemerkt.erneuern) {
     $("karte").style.visibility = "hidden";
     anmeldung("refresh_token", { refresh_token: gemerkt.erneuern })
+      .then(pruefen)
       .then(programmLaden)
       .then(programmStarten)
       .catch(function (e) {
         $("karte").style.visibility = "";
-        fehler(e instanceof TypeError || /Zugang/.test(e.message) ? e : new Error("Bitte neu anmelden."));
+        fehler(e instanceof TypeError || /Zugang/.test(e.message) || e.abgebrochen ? e : new Error("Bitte neu anmelden."));
       });
   } else {
     $("email").focus();

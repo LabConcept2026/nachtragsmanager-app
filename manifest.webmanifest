@@ -1,7 +1,7 @@
 {
-  "name": "Nachtragsmanager",
-  "short_name": "Nachträge",
-  "description": "Anmeldung zum Nachtragsmanager",
+  "name": "LC Tool",
+  "short_name": "LC Tool",
+  "description": "Anmeldung zum LC Tool",
   "lang": "de",
   "start_url": "./",
   "scope": "./",
